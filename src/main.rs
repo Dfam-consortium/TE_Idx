@@ -1,19 +1,8 @@
+use anyhow::{bail, Result};
 use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand};
 use std::path::Path;
-
-use te_idx::bgzf_filter;
-// use te_idx::get_chrom_id;
-use te_idx::all_annotations;
-use te_idx::assembly_data;
-use te_idx::idx_query;
-use te_idx::json_query;
-use te_idx::prep_beds;
-use te_idx::prepare_assembly;
-use te_idx::read_family_assembly_annotations;
-
-mod idx;
-
+use std::process::ExitCode;
 use te_idx::{DATA_DIR, EXPORT_DIR, INDEX_DATA_TYPES, JSON_DATA_TYPES};
 
 #[derive(Parser)]
@@ -37,13 +26,13 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Search an individual .bed.bgz file for matches in a specified column
+    /// Search one family's file (one sequence's, for masks) for matches in a specified column
     BgzfFilter {
         /// Type of data to be indexed/searched
         #[arg(short, long, verbatim_doc_comment)]
         #[clap(value_parser = PossibleValuesParser::new(INDEX_DATA_TYPES), required(true))]
         data_type: String,
-        /// Family name, corresponds to compressed TSV file prefix
+        /// Family accession; for masks, the sequence name
         #[arg(long, short, verbatim_doc_comment)]
         fam: String,
         /// Column number to be searched. 1-indexed
@@ -59,14 +48,14 @@ pub enum Commands {
         #[arg(long, short, verbatim_doc_comment)]
         web_fmt: bool,
     },
-    /// Build file for grouped .bed.bgz files
+    /// Build the file that answers region queries across families
     BuildIdx {
         /// Type of data to be indexed/searched
         #[arg(short, long, verbatim_doc_comment)]
         #[clap(value_parser = PossibleValuesParser::new(INDEX_DATA_TYPES), required(true))]
         data_type: String,
     },
-    /// Split TSV files into compressed BED files by accession
+    /// Split a TSV export into one BPAF file per accession
     PrepBeds {
         /// Input file from buildFullRegion.py. Should be in accession order
         #[arg(short, long, verbatim_doc_comment)]
@@ -78,7 +67,7 @@ pub enum Commands {
     },
     /// Given an assembly name, check for and process all present exports
     PrepareAssembly {},
-    /// Search indexed BED files for all hits within a range
+    /// Search the index for all hits within a range
     IdxQuery {
         /// Type of data to be searched
         #[arg(short, long, verbatim_doc_comment)]
@@ -151,29 +140,19 @@ pub enum Commands {
     },
 }
 
-fn main() {
-    let cli = Cli::parse();
-
-    let data_directory = match cli.data_dir {
-        Some(dir) => dir,
-        None => DATA_DIR.to_string(),
-    };
-
-    let export_directory = match cli.exp_dir {
-        Some(dir) => dir,
-        None => EXPORT_DIR.to_string(),
-    };
-
-    let assembly = cli.assembly;
-
-    if !Path::new(&data_directory).exists() {
-        panic!(
+fn run(cli: Cli) -> Result<()> {
+    let data_dir = cli.data_dir.unwrap_or_else(|| DATA_DIR.to_string());
+    let export_dir = cli.exp_dir.unwrap_or_else(|| EXPORT_DIR.to_string());
+    let (data_dir, export_dir) = (Path::new(&data_dir), Path::new(&export_dir));
+    let assembly = cli.assembly.as_str();
+    if !data_dir.exists() {
+        bail!(
             "Data Directory \"{}\" Does Not Exist. A data path must be supplied if not run on dfam",
-            &data_directory
+            data_dir.display()
         );
-    };
+    }
 
-    match &cli.command {
+    match cli.command {
         Some(Commands::BgzfFilter {
             data_type,
             fam,
@@ -181,36 +160,21 @@ fn main() {
             term,
             outfile,
             web_fmt,
-        }) => {
-            bgzf_filter(
-                &assembly,
-                data_type,
-                fam,
-                position,
-                term,
-                outfile,
-                *web_fmt,
-                &data_directory,
-            )
-            .expect("Filter Failed");
-        }
-        Some(Commands::BuildIdx { data_type }) => {
-            let (filenames, bgz_dir, mut contig_index, index_file) =
-                match idx::prep_idx(&format!("{}/{}", &data_directory, &assembly), data_type) {
-                    Ok(res) => res,
-                    Err(e) => panic!(
-                        "Search Prep Failed, Assembly or Data Type May Not Exist - {:?}",
-                        e
-                    ),
-                };
-            idx::build_idx(&filenames, &bgz_dir, &mut contig_index, &index_file)
-                .expect("Indexing Failed")
-        }
+        }) => te_idx::bgzf_filter(
+            assembly,
+            &data_type,
+            &fam,
+            position,
+            term.as_deref(),
+            outfile.as_deref(),
+            web_fmt,
+            data_dir,
+        ),
+        Some(Commands::BuildIdx { data_type }) => te_idx::build_idx(assembly, &data_type, data_dir),
         Some(Commands::PrepBeds { in_tsv, data_type }) => {
-            match prep_beds(&assembly, in_tsv, data_type, &data_directory) {
-                Ok(()) => println!("Bed Files Created - {}", data_type),
-                Err(e) => panic!("{:?}", e),
-            }
+            te_idx::prep_beds(assembly, &in_tsv, &data_type, data_dir)?;
+            println!("Bed Files Created - {data_type}");
+            Ok(())
         }
         Some(Commands::IdxQuery {
             data_type,
@@ -220,38 +184,46 @@ fn main() {
             family,
             nrph,
         }) => {
-            let result = idx_query(
-                &assembly,
-                data_type,
-                chrom,
-                *start,
-                *end,
-                family,
+            let json = te_idx::idx_query(
+                assembly,
+                &data_type,
+                &chrom,
+                start,
+                end,
+                family.as_deref(),
                 nrph,
-                &data_directory,
-            )
-            .expect("Index Query Failed");
-            println!("{}", result)
+                data_dir,
+            )?;
+            println!("{json}");
+            Ok(())
         }
         Some(Commands::JsonQuery {
             data_type,
             key,
             target,
         }) => {
-            let ans = json_query(&assembly, data_type, key, target, &data_directory)
-                .expect("JSON Read Failed");
-            println!("{}", ans)
+            let answer =
+                te_idx::json_query(assembly, &data_type, &key, target.as_deref(), data_dir)?;
+            println!("{answer}");
+            Ok(())
         }
         Some(Commands::ReadFamilyAssemblyAnnotations { id, nrph, outfile }) => {
-            let _res =
-                read_family_assembly_annotations(id, &assembly, nrph, outfile, &data_directory);
+            te_idx::read_family_assembly_annotations(
+                &id,
+                assembly,
+                nrph,
+                outfile.as_deref(),
+                data_dir,
+            )
         }
         Some(Commands::PrepareAssembly {}) => {
-            if !Path::new(&export_directory).exists() {
-                panic!("Export Directory \"{}\" Does Not Exist. An export path must be supplied if not run on dfam", &export_directory);
-            };
-            prepare_assembly(&assembly, &data_directory, &export_directory)
-                .expect(format!("Assembly Prep for {} Failed", &assembly).as_str())
+            if !export_dir.exists() {
+                bail!(
+                    "Export Directory \"{}\" Does Not Exist. An export path must be supplied if not run on dfam",
+                    export_dir.display()
+                );
+            }
+            te_idx::prepare_assembly(assembly, data_dir, export_dir)
         }
         Some(Commands::MetaData {
             summary,
@@ -259,53 +231,28 @@ fn main() {
             benchmarks,
             masks,
             chromosomes,
-        }) => {
-            let _assem = assembly_data(
-                &assembly,
-                &data_directory,
-                summary,
-                annotations,
-                benchmarks,
-                masks,
-                chromosomes,
-            );
-        }
+        }) => te_idx::assembly_data(
+            assembly,
+            data_dir,
+            summary,
+            annotations,
+            benchmarks,
+            masks,
+            chromosomes,
+        ),
         Some(Commands::AllAnnotations { outfile }) => {
-            let _res = all_annotations(&assembly, outfile, &data_directory);
+            te_idx::all_annotations(assembly, outfile.as_deref(), data_dir)
         }
-        None => {}
+        None => Ok(()),
     }
 }
 
-// OLD CODE ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-// use te_idx::process_json;
-//  /// Convert JSON exports from PHPMyAdmin to a useable JSON file
-// ProcessJSON {
-//     /// Input JSON file, exported from PHPMyAdmin
-//     #[arg(short, long, verbatim_doc_comment)]
-//     in_file: String,
-//     /// Key attribute, such as accession, to be used in the new map
-//     #[arg(short, long, verbatim_doc_comment)]
-//     key: String,
-//     /// Optional: Output file. If not provided, will print to stdout
-//     #[arg(long, short)]
-//     outfile: Option<String>,
-// },
-
-// GetChromID {
-//     /// Name of assembly/assembly folder
-//     #[arg(short, long, verbatim_doc_comment)]
-//     assembly: String,
-//     /// Query to get ID for
-//     #[arg(long, short)]
-//     query: String,
-// },
-
-// Some(Commands::GetChromID { assembly, query }) => {
-//     println!("{}", get_chrom_id(assembly, query, &data_directory));
-// }
-// Some(Commands::ProcessJSON {
-//     in_file,
-//     key,
-//     outfile,
-// }) => process_json(in_file, key, outfile).expect("JSON Parse Failed"),
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
